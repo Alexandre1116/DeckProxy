@@ -24,7 +24,9 @@ Select an account to show its available usage windows. The key can display a sho
 - Press the key to refresh. A green check confirms success, and an alert indicates a failed refresh.
 - Quota refreshes automatically every two minutes. A `STALE` indicator marks the last known values after a temporary failure.
 
-The plugin queries Codex, Claude, Kimi and xAI usage through CLIProxyAPI. Other providers require a compatible quota provider configured in CLIProxyAPI. Availability and time windows depend on the account, provider, proxy version and installed quota providers. A missing value is shown as unavailable.
+The current source queries Codex, Claude, Kimi, xAI and Antigravity usage through CLIProxyAPI. Other providers require a compatible quota provider configured in CLIProxyAPI. Availability and time windows depend on the account, provider, proxy version and installed quota providers. A missing value is shown as unavailable.
+
+For Antigravity, select the account under **Usage remaining**. Existing quota keys also work without replacing the key. CLIProxyAPI must return a project ID for the account in its management account list; if the key says `Missing project`, check the account and proxy version. The key shows up to two windows, using the lowest remaining percentage across model groups for each window.
 
 ### Requests
 
@@ -46,9 +48,11 @@ streamdeck pack pt.cli-proxy.monitor.sdPlugin
 
 The manifest targets the Stream Deck Node.js 24 runtime.
 
+Run the quota regression tests with `node --test`.
+
 ## Version history
 
-The original v1.0 source is preserved in the `v1.0` Git tag, and its original installer is in [`versions`](versions/). The latest GitHub release is v3.5. The current source includes the v3.6 Marketplace package with SDK 3 support. The intermediate installers were overwritten during development and are unavailable. The original v1.0 interface is in Portuguese.
+The original v1.0 source is preserved in the `v1.0` Git tag, and its original installer is in [`versions`](versions/). The latest GitHub release is v3.5. The v3.6.1 test build adds Antigravity quota support on top of the SDK 3 Marketplace package. The intermediate installers were overwritten during development and are unavailable. The original v1.0 interface is in Portuguese.
 
 ## License
 
