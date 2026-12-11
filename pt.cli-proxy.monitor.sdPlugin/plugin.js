@@ -2,6 +2,7 @@ const { mkdirSync } = require('node:fs');
 const { homedir } = require('node:os');
 const path = require('node:path');
 const { History, remaining, codexRemaining, codexWindow } = require('./metrics');
+const { fetchAntigravityQuota } = require('./antigravity');
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
 const uuid = arg('-pluginUUID');
 const socket = new WebSocket('ws://127.0.0.1:' + arg('-port'));
@@ -10,7 +11,9 @@ const weeklyDisplays = new Map();
 const quotaCache = new Map();
 const manualRefresh = new Set();
 const quotaInterval = 2 * 60 * 1000;
-const labels = { hour:'Hour', day:'Today', week:'Week', month:'Month', quota:'Remaining', codex5:'Codex 5h', codexweek:'Codex week', codex:'Codex' };
+const legacyQuotaMetrics = ['codex', 'codex5', 'codexweek', 'quota'];
+const labels = { hour:'Hour', day:'Today', week:'Week', month:'Month', quota:'Remaining', codex5:'Codex 5h', codexweek:'Codex week', codex:'Codex', weeklyremaining:'Usage' };
+const providerOf = file => String(file.provider || file.type || '').trim().toLowerCase();
 let config = {}, history, busy = false, again = false;
 function send(event, context, payload) {
   socket.send(JSON.stringify({ event, context, payload }));
@@ -26,7 +29,6 @@ socket.onmessage = ({data}) => {
     case 'didReceiveGlobalSettings': config = payload.settings; break;
     case 'willAppear':
     case 'didReceiveSettings': {
-      weeklyDisplays.delete(context);
       const previous = keys.get(context);
       keys.set(context, {settings: payload.settings, action: action || previous?.action});
       break;
@@ -79,7 +81,7 @@ async function listCredentials(context, payload) {
       .map(file => ({
         index: file.auth_index,
         name: file.label || file.name || file.id || file.auth_index,
-        provider: file.provider || file.type || ''
+        provider: providerOf(file)
       }));
   } catch (err) {
     const messages = {
@@ -93,11 +95,14 @@ async function listCredentials(context, payload) {
   }
   send('sendToPropertyInspector', context, result);
 }
-async function fetchCodexQuota(server, key, authIndex) {
+async function findAccount(server, key, authIndex) {
   const credentials = await query(server, key, 'auth-files');
   const file = credentials.files?.find(item => item.auth_index === authIndex);
   if (!file) throw Error('Account missing');
-  if ((file.provider || file.type || '').toLowerCase() !== 'codex') throw Error('Not Codex');
+  return file;
+}
+async function fetchCodexQuota(server, key, authIndex, file) {
+  if (providerOf(file) !== 'codex') throw Error('Not Codex');
   let token = file.id_token;
   if (typeof token === 'string') {
     try { token = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()); }
@@ -127,13 +132,16 @@ async function fetchCodexQuota(server, key, authIndex) {
     return typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
   } catch { throw Error('Invalid API data'); }
 }
-async function fetchWeeklyQuota(server, key, authIndex) {
-  const credentials = await query(server, key, 'auth-files');
-  const file = credentials.files?.find(item => item.auth_index === authIndex);
-  if (!file) throw Error('Account missing');
-  const provider = String(file.provider || file.type || '').toLowerCase();
+async function fetchWeeklyQuota(server, key, authIndex, file) {
+  file ??= await findAccount(server, key, authIndex);
+  const provider = providerOf(file);
+  if (provider === 'antigravity') {
+    return fetchAntigravityQuota(file, request => query(server, key, 'api-call', {
+      auth_index: authIndex, ...request
+    }));
+  }
   if (provider === 'codex') {
-    const response = await fetchCodexQuota(server, key, authIndex);
+    const response = await fetchCodexQuota(server, key, authIndex, file);
     const windows = [];
     for (const [period, label] of [['five', '5H'], ['week', 'WK']]) {
       try { windows.push({label, percent:codexWindow(response, period).percent}); }
@@ -215,7 +223,7 @@ async function fetchWeeklyQuota(server, key, authIndex) {
   return windows.slice(0, 2);
 }
 
-async function cachedQuota(server, key, authIndex, force) {
+async function cachedQuota(server, key, authIndex, force, file) {
   const cacheKey = JSON.stringify([server, key, authIndex]);
   const previous = quotaCache.get(cacheKey);
   const now = Date.now();
@@ -224,7 +232,7 @@ async function cachedQuota(server, key, authIndex, force) {
     throw Error(previous.error);
   }
   try {
-    const windows = await fetchWeeklyQuota(server, key, authIndex);
+    const windows = await fetchWeeklyQuota(server, key, authIndex, file);
     quotaCache.set(cacheKey, {windows, updatedAt:now, retryAt:0});
     return {windows, stale:false};
   } catch (err) {
@@ -362,18 +370,25 @@ async function refresh() {
     const collect = () => shared('counts', () => counts(server, settings));
     const jobs = snapshot.map(async ([id, action]) => {
       const suffix = action.action?.split('.').pop();
-      const metric = suffix === 'requests'
+      let metric = suffix === 'requests'
         ? (['hour', 'day', 'week', 'month'].includes(action.settings.period) ? action.settings.period : 'hour')
         : suffix && suffix !== 'metric' ? suffix : (action.settings.metric || 'hour');
       const options = action.settings;
       let value;
       let failed = false;
+      let antigravity = false;
       try {
+        let file;
+        if (legacyQuotaMetrics.includes(metric) && options.auth) {
+          file = await shared('account/' + options.auth, () => findAccount(server, settings.key, options.auth));
+          antigravity = providerOf(file) === 'antigravity';
+          if (antigravity) metric = 'weeklyremaining';
+        }
         if (metric === 'weeklyremaining') {
           if (!options.auth) throw Error('Select account');
           const force = snapshot.some(([keyId, keyAction]) => forced.has(keyId) && keyAction.settings.auth === options.auth);
           const result = await shared('weekly/' + options.auth, () =>
-            cachedQuota(server, settings.key, options.auth, force));
+            cachedQuota(server, settings.key, options.auth, force, file));
           if (keys.get(id) === action && config === settings) {
             weeklyDisplays.set(id, {action, options, ...result});
             send('setTitle', id, {title:''});
@@ -384,8 +399,9 @@ async function refresh() {
         } else if (metric === 'codex') {
           if (!options.auth) throw Error('Select account');
           const response = await shared('codex/' + options.auth, () =>
-            fetchCodexQuota(server, settings.key, options.auth));
+            fetchCodexQuota(server, settings.key, options.auth, file));
           if (keys.get(id) === action && config === settings) {
+            weeklyDisplays.delete(id);
             send('setTitle', id, {title:''});
             send('setImage', id, {image: codexImage(response)});
           }
@@ -394,7 +410,7 @@ async function refresh() {
         } else if (metric === 'codex5' || metric === 'codexweek') {
           if (!options.auth) throw Error('Select account');
           const response = await shared('codex/' + options.auth, () =>
-            fetchCodexQuota(server, settings.key, options.auth));
+            fetchCodexQuota(server, settings.key, options.auth, file));
           value = codexRemaining(response, metric === 'codex5' ? 'five' : 'week');
         } else if (metric === 'quota') {
           if (!options.auth) throw Error('Select account');
@@ -413,11 +429,12 @@ async function refresh() {
           }
         }
       } catch (err) { failed = true; value = /429/.test(err.message) ? 'Rate limited' : err.message.length > 16 ? 'Unavailable' : err.message; }
-      if ((metric === 'codex' || metric === 'weeklyremaining' || suffix === 'requests') && keys.get(id) === action && config === settings) {
+      if ((weeklyDisplays.has(id) || metric === 'codex' || metric === 'weeklyremaining' || suffix === 'requests') &&
+          keys.get(id) === action && config === settings) {
         weeklyDisplays.delete(id);
         send('setImage', id, {});
       }
-      title(id, action, (labels[metric] || 'Weekly') + '\n' + value);
+      title(id, action, (antigravity ? 'Antigravity' : labels[metric] || 'Usage') + '\n' + value);
       feedback(id, action, !failed);
     });
     if (settings.collect) jobs.push(collect().catch(() => {}));
