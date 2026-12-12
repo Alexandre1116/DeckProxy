@@ -17,6 +17,18 @@ const periods = [
   ['MO', /^(month|monthly)( limit)?$/]
 ];
 
+function parseResetTime(value) {
+  if (typeof value !== 'string') return undefined;
+  const reset = value.trim();
+  const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(reset);
+  if (!match) return undefined;
+  // Date.parse can roll an invalid calendar day into the next month.
+  const day = new Date(`${match[1]}T00:00:00Z`);
+  if (!Number.isFinite(+day) || !day.toISOString().startsWith(match[1])) return undefined;
+  const ms = Date.parse(reset);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 function parseBuckets(payload) {
   const buckets = new Map();
   for (const [groupIndex, group] of (Array.isArray(payload?.groups) ? payload.groups : []).entries()) {
@@ -34,8 +46,9 @@ function parseBuckets(payload) {
         periods.find(([, pattern]) => pattern.test(window)))?.[0];
       if (!label) continue;
       const id = String(bucket.bucketId ?? bucket.bucket_id ?? '').trim().toLowerCase();
+      const resetAtMs = parseResetTime(bucket.resetTime ?? bucket.reset_time);
       buckets.set(JSON.stringify([groupName || groupIndex, id || label]), {
-        label, fraction, gemini: id.startsWith('gemini-') || groupName === 'gemini models'
+        label, fraction, resetAtMs, gemini: id.startsWith('gemini-') || groupName === 'gemini models'
       });
     }
   }
@@ -79,8 +92,11 @@ async function fetchAntigravityQuota(file, apiCall) {
   const short = values.some(bucket => bucket.label === '5H') ? '5H' : 'DAY';
   const other = short === '5H' ? 'DAY' : '5H';
   for (const label of [short, 'WK', other, 'MO']) {
-    const fractions = values.filter(bucket => bucket.label === label).map(bucket => bucket.fraction);
-    if (fractions.length) windows.push({label, percent: Math.round(Math.min(...fractions) * 100)});
+    let limiting;
+    for (const bucket of values) {
+      if (bucket.label === label && (!limiting || bucket.fraction < limiting.fraction)) limiting = bucket;
+    }
+    if (limiting) windows.push({label, percent: Math.round(limiting.fraction * 100), resetAtMs: limiting.resetAtMs});
   }
   return windows.slice(0, 2);
 }

@@ -24,6 +24,8 @@ Select an account to show its available usage windows. The key can display a sho
 - Press the key to refresh. A green check confirms success, and an alert indicates a failed refresh.
 - Quota refreshes automatically every two minutes. A `STALE` indicator marks the last known values after a temporary failure.
 
+Antigravity and Codex show the time until the provider's reset, for example `4h 32m` or `2d 04h 32m`, next to the remaining percentage. The countdown updates on the key without contacting the provider. If the reset is missing or has passed, the key shows the original window label until a future reset is known.
+
 The current source queries Codex, Claude, Kimi, xAI and Antigravity usage through CLIProxyAPI. Other providers require a compatible quota provider configured in CLIProxyAPI. Availability and time windows depend on the account, provider, proxy version and installed quota providers. A missing value is shown as unavailable.
 
 For Antigravity, select the account under **Usage remaining**. Existing quota keys also work without replacing the key. CLIProxyAPI must return a project ID for the account in its management account list; if the key says `Missing project`, check the account and proxy version. The key shows up to two windows, using the lowest remaining percentage across model groups for each window.

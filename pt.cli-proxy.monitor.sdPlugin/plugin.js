@@ -124,14 +124,24 @@ async function fetchCodexQuota(server, key, authIndex, file) {
     url: 'https://chatgpt.com/backend-api/wham/usage',
     header
   });
+  const receivedAt = Date.now();
   const status = response.status_code ?? response.statusCode;
   if (status < 200 || status >= 300 || !Number.isFinite(Number(status))) {
     throw Error(status ? 'Account ' + status : 'Invalid API data');
   }
   try {
-    return typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
+    const body = typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
+    return {body, receivedAt};
   } catch { throw Error('Invalid API data'); }
 }
+
+function codexWindows({body, receivedAt}) {
+  return [['five', '5H'], ['week', 'WK']].map(([period, label]) => {
+    try { return {label, ...codexWindow(body, period, receivedAt)}; }
+    catch { return {label}; }
+  });
+}
+
 async function fetchWeeklyQuota(server, key, authIndex, file) {
   file ??= await findAccount(server, key, authIndex);
   const provider = providerOf(file);
@@ -141,12 +151,8 @@ async function fetchWeeklyQuota(server, key, authIndex, file) {
     }));
   }
   if (provider === 'codex') {
-    const response = await fetchCodexQuota(server, key, authIndex, file);
-    const windows = [];
-    for (const [period, label] of [['five', '5H'], ['week', 'WK']]) {
-      try { windows.push({label, percent:codexWindow(response, period).percent}); }
-      catch {}
-    }
+    const windows = codexWindows(await fetchCodexQuota(server, key, authIndex, file))
+      .filter(window => window.percent !== undefined);
     if (!windows.length) throw Error('Unavailable');
     return windows;
   }
@@ -243,7 +249,17 @@ async function cachedQuota(server, key, authIndex, force, file) {
   }
 }
 
-function weeklyImage(windows, options, dimmed, stale) {
+function countdownLabel(window, now) {
+  if (!Number.isFinite(window.resetAtMs) || window.resetAtMs <= now) return window.label;
+  const total = Math.ceil((window.resetAtMs - now) / 60_000);
+  const minutes = total % 60;
+  const hours = Math.floor(total / 60);
+  const pad = n => String(n).padStart(2, '0');
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${pad(hours % 24)}h ${pad(minutes)}m`;
+  return hours ? `${hours}h ${pad(minutes)}m` : `${minutes}m`;
+}
+
+function weeklyImage(windows, options, dimmed, stale, rowLabels) {
   const good = /^#[0-9a-f]{6}$/i.test(options.goodColor) ? options.goodColor : '#4aebb0';
   const medium = /^#[0-9a-f]{6}$/i.test(options.mediumColor) ? options.mediumColor : '#ffd34e';
   const low = /^#[0-9a-f]{6}$/i.test(options.lowColor) ? options.lowColor : '#fa554f';
@@ -255,8 +271,9 @@ function weeklyImage(windows, options, dimmed, stale) {
   const rows = windows.map((window, i) => {
     const y = windows.length === 1 ? 44 : 17 + i * 72;
     const color = window.percent <= threshold ? low : window.percent < mediumThreshold ? medium : good;
+    const label = rowLabels[i];
     return `<text x="13" y="${y + 24}" font-family="Arial,sans-serif" font-size="26" font-weight="bold" fill="#fff">${window.percent}%</text>
-      <text x="130" y="${y + 20}" text-anchor="end" font-family="Arial,sans-serif" font-size="16" font-weight="bold" fill="${color}">${window.label}</text>
+      <text x="130" y="${y + (label.length > 6 ? 4 : 20)}" text-anchor="end" font-family="Arial,sans-serif" font-size="${label === window.label ? 16 : 13}" font-weight="bold" fill="${color}">${label}</text>
       <rect x="13" y="${y + 35}" width="118" height="6" rx="3" fill="#42585c"/>
       <rect x="13" y="${y + 35}" width="${Math.round(118 * window.percent / 100)}" height="6" rx="3" fill="${color}"/>`;
   }).join('');
@@ -269,13 +286,25 @@ function weeklyImage(windows, options, dimmed, stale) {
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
 
+function renderQuota(id, display, dimmed = false) {
+  const now = Date.now();
+  const rowLabels = display.windows.map(window => countdownLabel(window, now));
+  const signature = JSON.stringify([dimmed, rowLabels]);
+  if (signature === display.signature) return;
+  display.signature = signature;
+  const image = display.legacyCodex ? codexImage(display.windows, rowLabels) :
+    weeklyImage(display.windows, display.options, dimmed, display.stale, rowLabels);
+  send('setImage', id, {image});
+}
+
 let blinkPhase = false;
 setInterval(() => {
   blinkPhase = !blinkPhase;
   for (const [id, display] of weeklyDisplays) {
-    if (keys.get(id) !== display.action || !display.options.blink ||
-        !display.windows.some(window => window.percent <= Number(display.options.threshold ?? 20))) continue;
-    send('setImage', id, {image:weeklyImage(display.windows, display.options, blinkPhase, display.stale)});
+    if (keys.get(id) !== display.action || config !== display.settings) continue;
+    const dimmed = !display.legacyCodex && blinkPhase && !!display.options.blink &&
+      display.windows.some(window => window.percent <= Number(display.options.threshold ?? 20));
+    renderQuota(id, display, dimmed);
   }
 }, 750);
 
@@ -295,36 +324,23 @@ function requestsImage(count, period, options) {
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
 
-function codexImage(response) {
-  function row(period, label, y) {
-    let window;
-    try { window = codexWindow(response, period); }
-    catch { window = null; }
-    const percent = window?.percent;
+function codexImage(windows, rowLabels) {
+  function row(index, y) {
+    const percent = windows[index].percent;
     const amount = percent === undefined ? '—' : percent + '%';
-    let remainingTime = '';
-    const reset = Number(window?.resetAt);
-    const offset = Number(window?.resetAfter);
-    const seconds = Number.isFinite(reset) && reset > 0
-      ? Math.max(0, reset - Date.now() / 1000)
-      : Number.isFinite(offset) && offset > 0 ? offset : 0;
-    if (seconds > 0) {
-      remainingTime = seconds >= 86400 ? Math.ceil(seconds / 86400) + 'd' :
-        seconds >= 3600 ? Math.ceil(seconds / 3600) + 'h' : Math.ceil(seconds / 60) + 'm';
-    }
+    const label = rowLabels[index];
     const color = percent === undefined ? '#78878c' : percent <= 20 ? '#fa806b' : '#4aebb0';
     const width = percent === undefined ? 0 : Math.round(78 * percent / 100);
     return `<text x="13" y="${y + 23}" font-size="25" font-weight="700" fill="#fff">${amount}</text>
-      <text x="130" y="${y + 15}" text-anchor="end" font-size="15" font-weight="700" fill="${color}">${label}</text>
-      <text x="130" y="${y + 33}" text-anchor="end" font-size="13" fill="#dbe5e7">${remainingTime}</text>
+      <text x="130" y="${y + (label.length > 6 ? 4 : 15)}" text-anchor="end" font-size="${label === windows[index].label ? 15 : 13}" font-weight="700" fill="${color}">${label}</text>
       <rect x="13" y="${y + 32}" width="78" height="5" rx="2.5" fill="#42585c"/>
       <rect x="13" y="${y + 32}" width="${width}" height="5" rx="2.5" fill="${color}"/>`;
   }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" font-family="Arial,sans-serif">
     <rect width="144" height="144" rx="20" fill="#101e22"/>
-    ${row('five', '5H', 15)}
+    ${row(0, 15)}
     <path d="M13 72h118" stroke="#364c50" stroke-width="1"/>
-    ${row('week', 'WK', 86)}
+    ${row(1, 86)}
   </svg>`;
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
@@ -390,9 +406,10 @@ async function refresh() {
           const result = await shared('weekly/' + options.auth, () =>
             cachedQuota(server, settings.key, options.auth, force, file));
           if (keys.get(id) === action && config === settings) {
-            weeklyDisplays.set(id, {action, options, ...result});
+            const display = {action, options, settings, ...result};
+            weeklyDisplays.set(id, display);
             send('setTitle', id, {title:''});
-            send('setImage', id, {image:weeklyImage(result.windows, options, false, result.stale)});
+            renderQuota(id, display);
           }
           feedback(id, action, !result.stale);
           return;
@@ -401,9 +418,10 @@ async function refresh() {
           const response = await shared('codex/' + options.auth, () =>
             fetchCodexQuota(server, settings.key, options.auth, file));
           if (keys.get(id) === action && config === settings) {
-            weeklyDisplays.delete(id);
+            const display = {action, options, settings, windows:codexWindows(response), legacyCodex:true};
+            weeklyDisplays.set(id, display);
             send('setTitle', id, {title:''});
-            send('setImage', id, {image: codexImage(response)});
+            renderQuota(id, display);
           }
           feedback(id, action, true);
           return;
@@ -411,7 +429,7 @@ async function refresh() {
           if (!options.auth) throw Error('Select account');
           const response = await shared('codex/' + options.auth, () =>
             fetchCodexQuota(server, settings.key, options.auth, file));
-          value = codexRemaining(response, metric === 'codex5' ? 'five' : 'week');
+          value = codexRemaining(response.body, metric === 'codex5' ? 'five' : 'week');
         } else if (metric === 'quota') {
           if (!options.auth) throw Error('Select account');
           const response = await shared('quota/' + options.auth, () =>

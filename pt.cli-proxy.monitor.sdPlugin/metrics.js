@@ -51,7 +51,9 @@ function remaining(response, windowName) {
 }
 
 
-function codexWindow(payload, period) {
+// wham/usage gives Unix seconds plus a relative fallback, not window lengths:
+// https://github.com/openai/codex/blob/f2f97bcf3d365a5025aad242376794df3694a88e/codex-rs/codex-backend-openapi-models/src/models/rate_limit_window_snapshot.rs
+function codexWindow(payload, period, receivedAt) {
   const limit = payload.rate_limit ?? payload.rateLimit;
   const primary = limit?.primary_window ?? limit?.primaryWindow;
   const secondary = limit?.secondary_window ?? limit?.secondaryWindow;
@@ -71,7 +73,19 @@ function codexWindow(payload, period) {
   if (raw === undefined || raw === null || raw === '') throw Error('No quota');
   const used = Number(raw);
   if (!Number.isFinite(used) || used < 0 || used > 100) throw Error('No quota');
-  return {percent: Math.round(100 - used), resetAt: selected.reset_at ?? selected.resetAt, resetAfter: selected.reset_after_seconds ?? selected.resetAfterSeconds};
+  const toMillis = value => {
+    const seconds = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    const ms = typeof seconds === 'number' ? seconds * 1000 : NaN;
+    return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+  };
+  const absolute = toMillis(selected.reset_at ?? selected.resetAt);
+  const offset = toMillis(selected.reset_after_seconds ?? selected.resetAfterSeconds);
+  const relative = receivedAt + offset;
+  return {
+    percent: Math.round(100 - used),
+    // An expired absolute timestamp stays expired even if a relative value is present.
+    resetAtMs: absolute ?? (Number.isSafeInteger(relative) ? relative : undefined)
+  };
 }
 
 function codexRemaining(payload, period) {
