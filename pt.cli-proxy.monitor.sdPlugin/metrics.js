@@ -41,17 +41,41 @@ class History {
   }
 }
 
-function remaining(response, windowName) {
-  const buckets = (response.groups ?? []).flatMap(group => group.buckets ?? []);
-  const fractions = buckets.filter(bucket => !windowName || bucket.window === windowName)
-    .map(bucket => bucket.remainingFraction)
-    .filter(value => Number.isFinite(value) && value >= 0 && value <= 1);
-  if (!fractions.length) throw Error('No quota');
-  return Math.round(100 * Math.min(...fractions)) + '%';
+function parseResetTime(value) {
+  if (typeof value !== 'string') return undefined;
+  const reset = value.trim();
+  const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(reset);
+  if (!match) return undefined;
+  // Date.parse can roll an invalid calendar day into the next month.
+  const day = new Date(`${match[1]}T00:00:00Z`);
+  if (!Number.isFinite(+day) || !day.toISOString().startsWith(match[1])) return undefined;
+  const ms = Date.parse(reset);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
+function positiveNumber(value) {
+  const number = typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : value;
+  return typeof number === 'number' && Number.isFinite(number) && number > 0 ? number : undefined;
+}
 
-function codexWindow(payload, period) {
+// Kimi and xAI field contracts: https://github.com/router-for-me/Cli-Proxy-API-Management-Center/blob/34951f816c2f55b736616b24c2e8e5e14c7af3d4/src/utils/quota/builders.ts
+function kimiResetTime(detail, receivedAt) {
+  for (const raw of [detail.reset_at, detail.resetAt, detail.reset_time, detail.resetTime]) {
+    const iso = parseResetTime(raw);
+    if (iso !== undefined) return iso;
+    const timestamp = positiveNumber(raw);
+    const ms = timestamp < 1e11 ? timestamp * 1000 : timestamp;
+    if (Number.isSafeInteger(ms)) return ms;
+  }
+  for (const raw of [detail.reset_in, detail.resetIn, detail.ttl]) {
+    const ms = receivedAt + positiveNumber(raw) * 1000;
+    if (Number.isSafeInteger(ms)) return ms;
+  }
+}
+
+// wham/usage gives Unix seconds plus a relative fallback, not window lengths:
+// https://github.com/openai/codex/blob/f2f97bcf3d365a5025aad242376794df3694a88e/codex-rs/codex-backend-openapi-models/src/models/rate_limit_window_snapshot.rs
+function codexWindow(payload, period, receivedAt) {
   const limit = payload.rate_limit ?? payload.rateLimit;
   const primary = limit?.primary_window ?? limit?.primaryWindow;
   const secondary = limit?.secondary_window ?? limit?.secondaryWindow;
@@ -71,11 +95,19 @@ function codexWindow(payload, period) {
   if (raw === undefined || raw === null || raw === '') throw Error('No quota');
   const used = Number(raw);
   if (!Number.isFinite(used) || used < 0 || used > 100) throw Error('No quota');
-  return {percent: Math.round(100 - used), resetAt: selected.reset_at ?? selected.resetAt, resetAfter: selected.reset_after_seconds ?? selected.resetAfterSeconds};
+  const toMillis = value => {
+    const seconds = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    const ms = typeof seconds === 'number' ? seconds * 1000 : NaN;
+    return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+  };
+  const absolute = toMillis(selected.reset_at ?? selected.resetAt);
+  const offset = toMillis(selected.reset_after_seconds ?? selected.resetAfterSeconds);
+  const relative = receivedAt + offset;
+  return {
+    percent: Math.round(100 - used),
+    // An expired absolute timestamp stays expired even if a relative value is present.
+    resetAtMs: absolute ?? (Number.isSafeInteger(relative) ? relative : undefined)
+  };
 }
 
-function codexRemaining(payload, period) {
-  return codexWindow(payload, period).percent + '%';
-}
-
-module.exports = { History, remaining, codexRemaining, codexWindow };
+module.exports = { History, codexWindow, parseResetTime, kimiResetTime };

@@ -1,3 +1,5 @@
+const { parseResetTime } = require('./metrics');
+
 // CLIProxyAPI Management Center's retrieveUserQuotaSummary request and response contract:
 // https://github.com/router-for-me/Cli-Proxy-API-Management-Center/blob/34951f816c2f55b736616b24c2e8e5e14c7af3d4/src/features/quota/providers/antigravity/data.ts
 const hosts = [
@@ -34,8 +36,9 @@ function parseBuckets(payload) {
         periods.find(([, pattern]) => pattern.test(window)))?.[0];
       if (!label) continue;
       const id = String(bucket.bucketId ?? bucket.bucket_id ?? '').trim().toLowerCase();
+      const resetAtMs = parseResetTime(bucket.resetTime ?? bucket.reset_time);
       buckets.set(JSON.stringify([groupName || groupIndex, id || label]), {
-        label, fraction, gemini: id.startsWith('gemini-') || groupName === 'gemini models'
+        label, fraction, resetAtMs, gemini: id.startsWith('gemini-') || groupName === 'gemini models'
       });
     }
   }
@@ -79,8 +82,11 @@ async function fetchAntigravityQuota(file, apiCall) {
   const short = values.some(bucket => bucket.label === '5H') ? '5H' : 'DAY';
   const other = short === '5H' ? 'DAY' : '5H';
   for (const label of [short, 'WK', other, 'MO']) {
-    const fractions = values.filter(bucket => bucket.label === label).map(bucket => bucket.fraction);
-    if (fractions.length) windows.push({label, percent: Math.round(Math.min(...fractions) * 100)});
+    let limiting;
+    for (const bucket of values) {
+      if (bucket.label === label && (!limiting || bucket.fraction < limiting.fraction)) limiting = bucket;
+    }
+    if (limiting) windows.push({label, percent: Math.round(limiting.fraction * 100), resetAtMs: limiting.resetAtMs});
   }
   return windows.slice(0, 2);
 }

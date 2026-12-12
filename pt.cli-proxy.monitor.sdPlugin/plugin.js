@@ -1,7 +1,7 @@
 const { mkdirSync } = require('node:fs');
 const { homedir } = require('node:os');
 const path = require('node:path');
-const { History, remaining, codexRemaining, codexWindow } = require('./metrics');
+const { History, codexWindow, parseResetTime, kimiResetTime } = require('./metrics');
 const { fetchAntigravityQuota } = require('./antigravity');
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
 const uuid = arg('-pluginUUID');
@@ -124,14 +124,52 @@ async function fetchCodexQuota(server, key, authIndex, file) {
     url: 'https://chatgpt.com/backend-api/wham/usage',
     header
   });
+  const receivedAt = Date.now();
   const status = response.status_code ?? response.statusCode;
   if (status < 200 || status >= 300 || !Number.isFinite(Number(status))) {
     throw Error(status ? 'Account ' + status : 'Invalid API data');
   }
   try {
-    return typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
+    const body = typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
+    return {body, receivedAt};
   } catch { throw Error('Invalid API data'); }
 }
+
+function codexWindows({body, receivedAt}) {
+  return [['five', '5H'], ['week', 'WK']].map(([period, label]) => {
+    try { return {label, ...codexWindow(body, period, receivedAt)}; }
+    catch { return {label}; }
+  });
+}
+
+const genericPeriods = [['5H', /^(5h|5 hours|five.hour)$/i], ['DAY', /^(day|daily|24h|1d)$/i], ['WK', /^(week|weekly|7d|7 days|seven.day)$/i]];
+const genericLabel = name => genericPeriods.find(([, pattern]) => pattern.test(String(name ?? '').trim()))?.[0];
+
+// https://github.com/router-for-me/CLIProxyAPI/blob/4dfba2f57e4cdb8202cce1efd33c94a75fd9cdf8/sdk/pluginapi/types.go#L2271-L2302
+function genericWindow(buckets, match, label) {
+  let limiting;
+  let fraction = Infinity;
+  for (const bucket of buckets) {
+    if (!bucket || !match(bucket)) continue;
+    const raw = bucket.remainingFraction ?? bucket.remaining_fraction;
+    if (typeof raw !== 'number' && !(typeof raw === 'string' && raw.trim())) continue;
+    const value = Number(raw);
+    if (value >= 0 && value <= 1 && value < fraction) {
+      limiting = bucket;
+      fraction = value;
+    }
+  }
+  if (limiting) return {
+    label: label ?? genericLabel(limiting.window) ?? 'Quota', percent: Math.round(fraction * 100),
+    resetAtMs: parseResetTime(limiting.resetTime ?? limiting.reset_time)
+  };
+}
+
+async function fetchGenericBuckets(server, key, authIndex) {
+  const quota = await query(server, key, 'quota/fetch', {auth_index:authIndex});
+  return (quota.groups ?? []).flatMap(group => group.buckets ?? []);
+}
+
 async function fetchWeeklyQuota(server, key, authIndex, file) {
   file ??= await findAccount(server, key, authIndex);
   const provider = providerOf(file);
@@ -141,12 +179,8 @@ async function fetchWeeklyQuota(server, key, authIndex, file) {
     }));
   }
   if (provider === 'codex') {
-    const response = await fetchCodexQuota(server, key, authIndex, file);
-    const windows = [];
-    for (const [period, label] of [['five', '5H'], ['week', 'WK']]) {
-      try { windows.push({label, percent:codexWindow(response, period).percent}); }
-      catch {}
-    }
+    const windows = codexWindows(await fetchCodexQuota(server, key, authIndex, file))
+      .filter(window => window.percent !== undefined);
     if (!windows.length) throw Error('Unavailable');
     return windows;
   }
@@ -167,58 +201,55 @@ async function fetchWeeklyQuota(server, key, authIndex, file) {
       auth_index:authIndex, method:'GET', url:request.url,
       header:{...request.header, Authorization:'Bearer $TOKEN$'}
     });
+    const receivedAt = Date.now();
     const status = Number(response.status_code ?? response.statusCode);
     if (!Number.isFinite(status) || status < 200 || status >= 300) throw Error(status ? 'Account ' + status : 'Invalid API data');
     let data = response.body;
     try { if (typeof data === 'string') data = JSON.parse(data); }
     catch { throw Error('Invalid API data'); }
     const windows = [];
-    function add(label, raw) {
+    function add(label, raw, resetAtMs) {
       if (raw === null || raw === undefined || raw === '') return;
       const used = Number(raw);
-      if (Number.isFinite(used) && used >= 0 && used <= 100) windows.push({label, percent:Math.round(100 - used)});
+      if (Number.isFinite(used) && used >= 0 && used <= 100) windows.push({label, percent:Math.round(100 - used), resetAtMs});
     }
     if (provider === 'claude') {
-      add('5H', data?.five_hour?.utilization);
-      add('WK', data?.seven_day?.utilization);
+      // https://github.com/router-for-me/Cli-Proxy-API-Management-Center/blob/34951f816c2f55b736616b24c2e8e5e14c7af3d4/src/features/quota/providers/claude/data.ts#L82-L107
+      add('5H', data?.five_hour?.utilization, parseResetTime(data?.five_hour?.resets_at));
+      add('WK', data?.seven_day?.utilization, parseResetTime(data?.seven_day?.resets_at));
     } else if (provider === 'kimi' || provider === 'kimi-ai') {
       for (const limit of data?.limits ?? []) {
         const duration = Number(limit.window?.duration ?? limit.duration);
-        const unit = String(limit.window?.timeUnit ?? limit.timeUnit ?? 'minute').toLowerCase();
+        const unit = String(limit.window?.timeUnit ?? limit.timeUnit ?? 'minute').trim().toLowerCase().replace(/^time_unit_/, '');
         const hours = unit.startsWith('week') ? duration * 168 : unit.startsWith('day') ? duration * 24 :
           unit.startsWith('hour') ? duration : unit.startsWith('sec') ? duration / 3600 : duration / 60;
         const label = hours === 24 ? 'DAY' : hours === 5 ? '5H' : hours === 168 ? 'WK' : '';
         const detail = limit.detail ?? limit;
         const total = Number(detail.limit);
         const rawUsed = detail.used ?? (detail.remaining != null ? total - Number(detail.remaining) : null);
-        if (label && total > 0 && rawUsed != null) add(label, Number(rawUsed) * 100 / total);
+        if (label && total > 0 && rawUsed != null) add(label, Number(rawUsed) * 100 / total, kimiResetTime(detail, receivedAt));
       }
       const usage = data?.usage;
       if (usage && Number(usage.limit) > 0) {
         const used = usage.used ?? (usage.remaining != null ? Number(usage.limit) - Number(usage.remaining) : null);
-        if (used != null && !windows.some(window => window.label === 'WK')) add('WK', 100 * Number(used) / Number(usage.limit));
+        if (used != null && !windows.some(window => window.label === 'WK')) {
+          add('WK', 100 * Number(used) / Number(usage.limit), kimiResetTime(usage, receivedAt));
+        }
       }
     } else {
       const config = data?.config;
       const period = config?.currentPeriod ?? config?.current_period;
       if (String(period?.type ?? 'weekly').toLowerCase().includes('weekly')) {
-        add('WK', config?.creditUsagePercent ?? config?.credit_usage_percent);
+        const end = period?.end ?? config?.billingPeriodEnd ?? config?.billing_period_end;
+        add('WK', config?.creditUsagePercent ?? config?.credit_usage_percent, parseResetTime(end));
       }
     }
     if (!windows.length) throw Error('Unavailable');
     return windows.slice(0, 2);
   }
-  const quota = await query(server, key, 'quota/fetch', {auth_index:authIndex});
-  const buckets = (quota.groups ?? []).flatMap(group => group.buckets ?? []);
-  const windows = [];
-  for (const [label, pattern] of [['5H', /^(5h|5 hours|five.hour)$/i], ['DAY', /^(day|daily|24h|1d)$/i], ['WK', /^(week|weekly|7d|7 days|seven.day)$/i]]) {
-    const values = buckets.filter(bucket => pattern.test(String(bucket.window ?? '').trim()))
-      .map(bucket => bucket.remainingFraction ?? bucket.remaining_fraction)
-      .filter(value => value !== null && value !== undefined && value !== '')
-      .map(Number)
-      .filter(value => Number.isFinite(value) && value >= 0 && value <= 1);
-    if (values.length) windows.push({label, percent:Math.round(Math.min(...values) * 100)});
-  }
+  const buckets = await fetchGenericBuckets(server, key, authIndex);
+  const windows = genericPeriods.map(([label, pattern]) =>
+    genericWindow(buckets, bucket => pattern.test(String(bucket.window ?? '').trim()), label)).filter(Boolean);
   if (!windows.length) throw Error('Unavailable');
   return windows.slice(0, 2);
 }
@@ -243,7 +274,19 @@ async function cachedQuota(server, key, authIndex, force, file) {
   }
 }
 
-function weeklyImage(windows, options, dimmed, stale) {
+function countdownLabel(window, now) {
+  if (!Number.isFinite(window.resetAtMs) || window.resetAtMs <= now) return window.label;
+  const left = window.resetAtMs - now;
+  if (left >= 86_400_000) return `${Math.round(left / 86_400_000)}d`;
+  if (left >= 3_600_000) return `${Math.round(left / 3_600_000)}h`;
+  return `${Math.max(1, Math.round(left / 60_000))}m`;
+}
+
+function quotaLabelText(label, baseline, color) {
+  return `<text x="130" y="${baseline}" text-anchor="end" font-family="Arial,sans-serif" font-size="16" font-weight="bold" fill="${color}">${label}</text>`;
+}
+
+function weeklyImage(windows, options, dimmed, stale, rowLabels) {
   const good = /^#[0-9a-f]{6}$/i.test(options.goodColor) ? options.goodColor : '#4aebb0';
   const medium = /^#[0-9a-f]{6}$/i.test(options.mediumColor) ? options.mediumColor : '#ffd34e';
   const low = /^#[0-9a-f]{6}$/i.test(options.lowColor) ? options.lowColor : '#fa554f';
@@ -253,10 +296,10 @@ function weeklyImage(windows, options, dimmed, stale) {
   const warning = windows.some(window => window.percent <= threshold);
   const flash = warning && options.blink && !dimmed;
   const rows = windows.map((window, i) => {
-    const y = windows.length === 1 ? 44 : 17 + i * 72;
+    const y = 17 + i * 72;
     const color = window.percent <= threshold ? low : window.percent < mediumThreshold ? medium : good;
     return `<text x="13" y="${y + 24}" font-family="Arial,sans-serif" font-size="26" font-weight="bold" fill="#fff">${window.percent}%</text>
-      <text x="130" y="${y + 20}" text-anchor="end" font-family="Arial,sans-serif" font-size="16" font-weight="bold" fill="${color}">${window.label}</text>
+      ${quotaLabelText(rowLabels[i], y + 24, color)}
       <rect x="13" y="${y + 35}" width="118" height="6" rx="3" fill="#42585c"/>
       <rect x="13" y="${y + 35}" width="${Math.round(118 * window.percent / 100)}" height="6" rx="3" fill="${color}"/>`;
   }).join('');
@@ -269,13 +312,25 @@ function weeklyImage(windows, options, dimmed, stale) {
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
 
+function renderQuota(id, display, dimmed = false) {
+  const now = Date.now();
+  const rowLabels = display.windows.map(window => countdownLabel(window, now));
+  const signature = JSON.stringify([dimmed, rowLabels]);
+  if (signature === display.signature) return;
+  display.signature = signature;
+  const image = display.legacyCodex ? codexImage(display.windows, rowLabels) :
+    weeklyImage(display.windows, display.options, dimmed, display.stale, rowLabels);
+  send('setImage', id, {image});
+}
+
 let blinkPhase = false;
 setInterval(() => {
   blinkPhase = !blinkPhase;
   for (const [id, display] of weeklyDisplays) {
-    if (keys.get(id) !== display.action || !display.options.blink ||
-        !display.windows.some(window => window.percent <= Number(display.options.threshold ?? 20))) continue;
-    send('setImage', id, {image:weeklyImage(display.windows, display.options, blinkPhase, display.stale)});
+    if (keys.get(id) !== display.action || config !== display.settings) continue;
+    const dimmed = !display.legacyCodex && blinkPhase && !!display.options.blink &&
+      display.windows.some(window => window.percent <= Number(display.options.threshold ?? 20));
+    renderQuota(id, display, dimmed);
   }
 }, 750);
 
@@ -295,36 +350,22 @@ function requestsImage(count, period, options) {
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
 
-function codexImage(response) {
-  function row(period, label, y) {
-    let window;
-    try { window = codexWindow(response, period); }
-    catch { window = null; }
-    const percent = window?.percent;
+function codexImage(windows, rowLabels) {
+  function row(index, y) {
+    const percent = windows[index].percent;
     const amount = percent === undefined ? '—' : percent + '%';
-    let remainingTime = '';
-    const reset = Number(window?.resetAt);
-    const offset = Number(window?.resetAfter);
-    const seconds = Number.isFinite(reset) && reset > 0
-      ? Math.max(0, reset - Date.now() / 1000)
-      : Number.isFinite(offset) && offset > 0 ? offset : 0;
-    if (seconds > 0) {
-      remainingTime = seconds >= 86400 ? Math.ceil(seconds / 86400) + 'd' :
-        seconds >= 3600 ? Math.ceil(seconds / 3600) + 'h' : Math.ceil(seconds / 60) + 'm';
-    }
     const color = percent === undefined ? '#78878c' : percent <= 20 ? '#fa806b' : '#4aebb0';
     const width = percent === undefined ? 0 : Math.round(78 * percent / 100);
     return `<text x="13" y="${y + 23}" font-size="25" font-weight="700" fill="#fff">${amount}</text>
-      <text x="130" y="${y + 15}" text-anchor="end" font-size="15" font-weight="700" fill="${color}">${label}</text>
-      <text x="130" y="${y + 33}" text-anchor="end" font-size="13" fill="#dbe5e7">${remainingTime}</text>
+      ${quotaLabelText(rowLabels[index], y + 23, color)}
       <rect x="13" y="${y + 32}" width="78" height="5" rx="2.5" fill="#42585c"/>
       <rect x="13" y="${y + 32}" width="${width}" height="5" rx="2.5" fill="${color}"/>`;
   }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" font-family="Arial,sans-serif">
     <rect width="144" height="144" rx="20" fill="#101e22"/>
-    ${row('five', '5H', 15)}
+    ${row(0, 15)}
     <path d="M13 72h118" stroke="#364c50" stroke-width="1"/>
-    ${row('week', 'WK', 86)}
+    ${row(1, 86)}
   </svg>`;
   return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 }
@@ -374,6 +415,15 @@ async function refresh() {
         ? (['hour', 'day', 'week', 'month'].includes(action.settings.period) ? action.settings.period : 'hour')
         : suffix && suffix !== 'metric' ? suffix : (action.settings.metric || 'hour');
       const options = action.settings;
+      function showQuota(result) {
+        if (keys.get(id) === action && config === settings) {
+          const display = {action, options, settings, ...result};
+          weeklyDisplays.set(id, display);
+          send('setTitle', id, {title:''});
+          renderQuota(id, display);
+        }
+        feedback(id, action, !result.stale);
+      }
       let value;
       let failed = false;
       let antigravity = false;
@@ -389,34 +439,28 @@ async function refresh() {
           const force = snapshot.some(([keyId, keyAction]) => forced.has(keyId) && keyAction.settings.auth === options.auth);
           const result = await shared('weekly/' + options.auth, () =>
             cachedQuota(server, settings.key, options.auth, force, file));
-          if (keys.get(id) === action && config === settings) {
-            weeklyDisplays.set(id, {action, options, ...result});
-            send('setTitle', id, {title:''});
-            send('setImage', id, {image:weeklyImage(result.windows, options, false, result.stale)});
-          }
-          feedback(id, action, !result.stale);
+          showQuota(result);
           return;
-        } else if (metric === 'codex') {
+        } else if (metric === 'codex' || metric === 'codex5' || metric === 'codexweek') {
           if (!options.auth) throw Error('Select account');
           const response = await shared('codex/' + options.auth, () =>
             fetchCodexQuota(server, settings.key, options.auth, file));
-          if (keys.get(id) === action && config === settings) {
-            weeklyDisplays.delete(id);
-            send('setTitle', id, {title:''});
-            send('setImage', id, {image: codexImage(response)});
+          if (metric === 'codex') {
+            showQuota({windows:codexWindows(response), legacyCodex:true});
+          } else {
+            const five = metric === 'codex5';
+            const window = codexWindow(response.body, five ? 'five' : 'week', response.receivedAt);
+            showQuota({windows:[{label:five ? '5H' : 'WK', ...window}]});
           }
-          feedback(id, action, true);
           return;
-        } else if (metric === 'codex5' || metric === 'codexweek') {
-          if (!options.auth) throw Error('Select account');
-          const response = await shared('codex/' + options.auth, () =>
-            fetchCodexQuota(server, settings.key, options.auth, file));
-          value = codexRemaining(response, metric === 'codex5' ? 'five' : 'week');
         } else if (metric === 'quota') {
           if (!options.auth) throw Error('Select account');
-          const response = await shared('quota/' + options.auth, () =>
-            query(server, settings.key, 'quota/fetch', {auth_index: options.auth}));
-          value = remaining(response, options.window);
+          const buckets = await shared('quota/' + options.auth, () =>
+            fetchGenericBuckets(server, settings.key, options.auth));
+          const window = genericWindow(buckets, bucket => !options.window || bucket.window === options.window);
+          if (!window) throw Error('No quota');
+          showQuota({windows:[window]});
+          return;
         } else {
           value = (await collect())[metric];
           if (suffix === 'requests') {
