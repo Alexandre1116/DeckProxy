@@ -1,3 +1,5 @@
+const { parseResetTime } = require('./metrics');
+
 // CLIProxyAPI Management Center's retrieveUserQuotaSummary request and response contract:
 // https://github.com/router-for-me/Cli-Proxy-API-Management-Center/blob/34951f816c2f55b736616b24c2e8e5e14c7af3d4/src/features/quota/providers/antigravity/data.ts
 const hosts = [
@@ -16,18 +18,6 @@ const periods = [
   ['WK', /^(week|weekly)( limit)?$/],
   ['MO', /^(month|monthly)( limit)?$/]
 ];
-
-function parseResetTime(value) {
-  if (typeof value !== 'string') return undefined;
-  const reset = value.trim();
-  const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(reset);
-  if (!match) return undefined;
-  // Date.parse can roll an invalid calendar day into the next month.
-  const day = new Date(`${match[1]}T00:00:00Z`);
-  if (!Number.isFinite(+day) || !day.toISOString().startsWith(match[1])) return undefined;
-  const ms = Date.parse(reset);
-  return Number.isFinite(ms) ? ms : undefined;
-}
 
 function parseBuckets(payload) {
   const buckets = new Map();

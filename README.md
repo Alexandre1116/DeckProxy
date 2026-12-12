@@ -6,7 +6,7 @@ DeckProxy is a Stream Deck plugin for CLIProxyAPI. Add an action to a key, choos
 
 ## Download and install
 
-1. Download `DeckProxy-v3.5.streamDeckPlugin` from the [latest release](https://github.com/Alexandre1116/DeckProxy/releases/latest).
+1. Download the `.streamDeckPlugin` installer from the [latest release](https://github.com/Alexandre1116/DeckProxy/releases/latest).
 2. Open the downloaded file on a Windows or macOS computer with Stream Deck **7.6 or later**.
 3. In the Stream Deck app, drag an action from **DeckProxy** onto a key.
 4. Enter your CLIProxyAPI address and management key, then select **Test connection**. Settings save automatically.
@@ -24,9 +24,9 @@ Select an account to show its available usage windows. The key can display a sho
 - Press the key to refresh. A green check confirms success, and an alert indicates a failed refresh.
 - Quota refreshes automatically every two minutes. A `STALE` indicator marks the last known values after a temporary failure.
 
-Antigravity and Codex show the time until the provider's reset, for example `4h 32m` or `2d 04h 32m`, next to the remaining percentage. The countdown updates on the key without contacting the provider. If the reset is missing or has passed, the key shows the original window label until a future reset is known.
+When a provider reports the reset time for a quota window, the key shows a countdown to the right of the remaining percentage. It rounds to the nearest day for at least 24 hours, hour for at least one hour, or minute below one hour (at least `1m` until reset). For example, 1 hour 2 minutes shows as `1h`, and 5 days 20 hours shows as `6d`. The countdown updates locally without contacting the provider. When the reset is missing, invalid or elapsed, the key keeps the window label instead of guessing.
 
-The current source queries Codex, Claude, Kimi, xAI and Antigravity usage through CLIProxyAPI. Other providers require a compatible quota provider configured in CLIProxyAPI. Availability and time windows depend on the account, provider, proxy version and installed quota providers. A missing value is shown as unavailable.
+The countdown works with the reported windows from Codex, Claude, Kimi (both domains), xAI and Antigravity. Other providers need a compatible CLIProxyAPI quota provider; its `quota/fetch` buckets must include a reset timestamp to show a countdown. Availability depends on the account, provider, proxy version and installed quota providers. A missing quota value is shown as unavailable.
 
 For Antigravity, select the account under **Usage remaining**. Existing quota keys also work without replacing the key. CLIProxyAPI must return a project ID for the account in its management account list; if the key says `Missing project`, check the account and proxy version. The key shows up to two windows, using the lowest remaining percentage across model groups for each window.
 
@@ -54,7 +54,7 @@ Run the quota regression tests with `node --test`.
 
 ## Version history
 
-The original v1.0 source is preserved in the `v1.0` Git tag, and its original installer is in [`versions`](versions/). The latest GitHub release is v3.5. The v3.6.1 test build adds Antigravity quota support on top of the SDK 3 Marketplace package. The intermediate installers were overwritten during development and are unavailable. The original v1.0 interface is in Portuguese.
+The original v1.0 source is preserved in the `v1.0` Git tag, and its original installer is in [`versions`](versions/). v3.6.1 added Antigravity quota support. The v3.6.3.0 test build adds rounded reset countdowns across quota providers. The original v1.0 interface is in Portuguese.
 
 ## License
 
